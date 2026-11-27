@@ -1,0 +1,75 @@
+[package]
+name = "openhunt-api"
+version = "0.1.0"
+edition = "2021"
+description = "Rust rewrite of the openHunt FastAPI backend — same behavior, ~10x smaller footprint for Render free tier (0.1 CPU / 512 MB)"
+license = "MIT"
+
+[[bin]]
+name = "openhunt-api"
+path = "src/main.rs"
+
+[dependencies]
+# Web framework
+axum = { version = "0.8", features = ["multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["limit", "cors", "trace"] }
+
+# Database (PostgreSQL, TLS via rustls — no openssl, smaller memory)
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "tls-rustls",
+  "postgres",
+  "chrono",
+  "uuid",
+  "json",
+  "migrate",
+  "macros",
+] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Auth / crypto (pure-Rust: far lighter than argon2-cffi + pyjwt + cryptography)
+jsonwebtoken = "9"
+argon2 = "0.5"
+scrypt = "0.11"
+# Pure-Rust Fernet (AES-128-CBC + HMAC-SHA256). The `fernet` crate pulls OpenSSL,
+# which we must avoid (rustls-only, no system libs).
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+base64 = "0.22"
+
+# Time / ids
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Parsing / HTTP client (rustls only, no openssl)
+regex = "1"
+# Lookarounds/backrefs for the Python-verbatim term and boundary regexes
+# (`regex` cannot express `(?<![\w+#])` / `(?!\w)`), see services/scoring.rs.
+fancy-regex = "0.14"
+reqwest = { version = "0.12", default-features = false, features = [
+  "rustls-tls",
+  "gzip",
+  "json",
+  "stream",
+] }
+scraper = "0.23"
+
+# Errors / logging
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+pdf-extract = { version = "0.8", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tokio-test = "0.4"

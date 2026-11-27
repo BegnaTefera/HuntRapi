@@ -1,0 +1,13 @@
+# Keep the Render build context small — target/ can be several GB locally.
+target/
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+*.log
+docs/
+graphify-out/
+tests/
+README.md
+render.yaml

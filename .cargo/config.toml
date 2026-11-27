@@ -1,0 +1,16 @@
+# Deployment profile: Render free web service — 0.1 CPU / 512 MB RAM.
+# Small binary + fast startup + low RSS.
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = 3
+
+[build]
+# Keep builds reproducible and lean
+incremental = false
