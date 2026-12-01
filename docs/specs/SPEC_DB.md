@@ -528,8 +528,10 @@ The container start-up avoids walking Alembic every cold boot:
    code propagated.
 
 ⇒ For the Rust rewrite: recognizing an existing DB means `SELECT version_num FROM alembic_version`
-and comparing to the expected head string; creating a fresh DB means replaying the revision chain
-with those exact ids.
+and comparing to the expected head string. A database at `0006_gmail_tracking` is upgraded
+transactionally by adding nullable `jobs.signals JSONB` and advancing the recorded revision to
+`0007_job_signals`; fresh databases use the consolidated embedded schema. Unknown existing
+revisions are rejected instead of replaying the fresh schema over existing objects.
 
 ### 3.5 Tests (`api/tests/conftest.py`)
 

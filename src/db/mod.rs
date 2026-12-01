@@ -191,13 +191,49 @@ pub async fn current_revision(pool: &PgPool) -> Option<String> {
     }
 }
 
+async fn upgrade_0006_to_0007(pool: &PgPool) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let current = sqlx::query_scalar::<_, String>(
+        "SELECT version_num FROM alembic_version LIMIT 1 FOR UPDATE",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    match current.as_deref() {
+        Some(HEAD_REVISION) => {
+            tx.commit().await?;
+            return Ok(());
+        }
+        Some("0006_gmail_tracking") => {}
+        Some(revision) => anyhow::bail!("unsupported schema revision {revision:?}"),
+        None => anyhow::bail!("alembic_version has no recorded revision"),
+    }
+
+    sqlx::query("ALTER TABLE jobs ADD COLUMN IF NOT EXISTS signals JSONB")
+        .execute(&mut *tx)
+        .await?;
+    let updated = sqlx::query("UPDATE alembic_version SET version_num = $1 WHERE version_num = $2")
+        .bind(HEAD_REVISION)
+        .bind("0006_gmail_tracking")
+        .execute(&mut *tx)
+        .await?;
+    if updated.rows_affected() != 1 {
+        anyhow::bail!(
+            "expected one alembic_version row at 0006_gmail_tracking, updated {}",
+            updated.rows_affected()
+        );
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Startup gate: skip when the DB is exactly at [`HEAD_REVISION`], otherwise
-/// run the embedded migrations.
+/// upgrade the previous Alembic revision or run the embedded migration for a
+/// fresh database.
 ///
-/// There is deliberately no ancestor walk (Python compares strings), and a DB
-/// sitting on an older Alembic revision is *not* silently "upgraded" by the
-/// consolidated migration; the post-check below turns that situation into a
-/// hard startup error instead of serving on a schema we do not understand.
+/// Unknown existing revisions are rejected rather than applying the
+/// consolidated fresh-schema migration over an existing database.
 pub async fn ensure_schema(pool: &PgPool) -> anyhow::Result<()> {
     let current = current_revision(pool).await;
 
@@ -214,7 +250,12 @@ pub async fn ensure_schema(pool: &PgPool) -> anyhow::Result<()> {
         head = HEAD_REVISION,
         "database schema is behind; running migrations"
     );
-    MIGRATOR.run(pool).await?;
+
+    match current.as_deref() {
+        Some("0006_gmail_tracking") => upgrade_0006_to_0007(pool).await?,
+        Some(revision) => anyhow::bail!("unsupported schema revision {revision:?}"),
+        None => MIGRATOR.run(pool).await?,
+    }
 
     // Confirm the SQL really left the DB at the expected Alembic revision.
     let after = current_revision(pool).await;

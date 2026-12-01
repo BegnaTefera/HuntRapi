@@ -401,5 +401,46 @@ async fn schema_matches_spec_and_jsonb_roundtrips() {
         .expect("second token exists");
     assert!(second.revoked_at.is_some());
 
+    // --- existing Alembic database upgrade from 0006 ----------------------
+    sqlx::query("ALTER TABLE jobs DROP COLUMN signals")
+        .execute(&pool)
+        .await
+        .expect("remove 0007 column");
+    sqlx::query("UPDATE alembic_version SET version_num = '0006_gmail_tracking'")
+        .execute(&pool)
+        .await
+        .expect("rewind Alembic revision");
+    sqlx::query("DROP TABLE _sqlx_migrations")
+        .execute(&pool)
+        .await
+        .expect("remove SQLx migration bookkeeping");
+
+    db::ensure_schema(&pool)
+        .await
+        .expect("upgrade existing Alembic database from 0006");
+    assert_eq!(
+        db::current_revision(&pool).await.as_deref(),
+        Some(db::HEAD_REVISION)
+    );
+    let signals_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM information_schema.columns \
+             WHERE table_schema = 'public' AND table_name = 'jobs' AND column_name = 'signals' \
+         )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check migrated jobs.signals");
+    assert!(signals_exists);
+    let sqlx_migrations_exists: bool =
+        sqlx::query_scalar("SELECT to_regclass('public._sqlx_migrations') IS NOT NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("check SQLx migration bookkeeping");
+    assert!(
+        !sqlx_migrations_exists,
+        "legacy upgrade must not run fresh-schema SQLx migration"
+    );
+
     pool.close().await;
 }
