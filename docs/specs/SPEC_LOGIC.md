@@ -111,7 +111,10 @@ class Profile:
     work_authorizations: set[str] = field(default_factory=set)
 ```
 
-- `years_experience` is **never read** by scoring. It is retained only for compatibility.
+- The Python reference scorer does not read `years_experience`. The Rust API extends this:
+  the optional profile value is persisted in `preferences` and compared with explicit minimum
+  years extracted from job descriptions. If candidate experience is unknown, no years-based
+  exclusion is applied.
 - The dashboard builds a `Profile` from DB rows and does **not** pass `remote_only`, so it
   keeps the default `True`:
 
@@ -167,6 +170,12 @@ SIGNALS_VERSION = 1
 _MAX_ITEMS = 30
 _MAX_CLAUSE_CHARS = 400
 ```
+
+The Rust API stores signals at version `2`, adding `seniority` (explicit role-level phrases
+from listing text) and `experience_years_required` (the highest numeric minimum detected in
+the description). Numeric requirements in tags are also checked directly. Version-1 records
+are stale and refreshed in batches from their stored job text.
+The Python scorer remains the version-1 compatibility reference.
 
 ### 1.5 Regexes (verbatim, `re.I` unless noted)
 
@@ -364,8 +373,14 @@ return isinstance(signals, Mapping) and signals.get("v") == SIGNALS_VERSION
 ```
 
 Only the version is checked; malformed/missing other keys are tolerated downstream via
-`.get(...) or []`. (`True == 1` in Python, so a JSON `true` would also satisfy this check;
-Rust should treat only numeric `1` as current unless replicating that quirk is required.)
+`.get(...) or []`. (`True == 1` in Python, so a JSON `true` would also satisfy this check.)
+
+The Rust implementation recognizes only version `2` as current. On extraction it additionally
+stores explicitly described seniority levels and numeric years-of-experience minimums. Its
+years parser recognizes common numeric forms such as `5+ years of experience`, `at least 5
+years' experience`, and `3-5 years of professional experience` (using the lower end of a
+range). These are text heuristics, not semantic interpretation; unrecognized wording is left
+unchecked.
 
 ### 1.8 `_signals_for(job)` - stored vs computed vs unknown
 
@@ -474,6 +489,11 @@ Exact behaviour:
   `senior|staff|principal|lead` (e.g. `"mid"` is ignored). Allowed values are normalized
   (strip, collapse whitespace, casefold) and subtracted. If the difference is non-empty,
   one reason lists the **sorted disallowed levels**.
+- **Rust extension**: seniority signals extracted from explicit description wording and exact
+  `senior`, `staff`, `principal`, or `lead` tags join the title/structured-field levels. Numeric
+  years requirements in tags are checked alongside the extracted description minimum. When both
+  candidate years and a listing minimum are known, the job is excluded if the minimum exceeds
+  the candidate value.
 - **Country**: only if `profile.country` is truthy. If no country clauses were extracted,
   the job passes. Otherwise all raw clauses are joined with a single space, then
   casefolded/whitespace-collapsed and searched for each configured country using
@@ -489,7 +509,8 @@ Exact behaviour:
 - **Work authorization**: only if the profile set is non-empty. For each required region
   (in extraction order), if `_contains_configured_value(region, configured)` is false =>
   one reason and stop. Empty regions are never stored by extraction.
-- Reason order is fixed: title, seniority, country, timezone, work authorization. Only the
+- Reason order is fixed: title, seniority, (Rust extension) experience, country, timezone,
+  work authorization. Only the
   first timezone/auth failure produces a reason.
 - If any reason exists, `score_job` returns `(0, reasons)` immediately; no positive reasons
   are added, and no additive scoring runs.
@@ -738,7 +759,7 @@ def backfill_signals(db: Session, *, limit: int = 3000, batch_size: int = 200) -
 
 Exact semantics:
 
-- Selection predicate: `coalesce(signals->>'v', '') != '1'`. This matches SQL NULL, JSON
+- Python reference selection predicate: `coalesce(signals->>'v', '') != '1'`. This matches SQL NULL, JSON
   null, a missing `v`, and any version other than the current string `"1"`.
 - Order: `jobs.id` ascending ("oldest first" in practice, ids increasing).
 - Batch size: `min(200, limit - done)`; default overall `limit=3000`. If `limit <= 0`, the
@@ -747,6 +768,8 @@ Exact semantics:
   batch**. There is no bulk upsert and no row locking.
 - `done` increments by the number of selected rows (all of which were outdated, so all were
   updated). Returns total updated.
+- The Rust dashboard refreshes stale version-1 records in batches of 100 when ranking jobs and
+  stores version-2 signals for subsequent requests.
 - Idempotent: rerunning immediately selects no rows (`0`). A version bump would select all
   old-version rows and rewrite them.
 - Uses `title`, `location_text`, `description` exactly as stored; a NULL description yields
@@ -3015,7 +3038,8 @@ replicate.
 
 | constant | value |
 |---|---|
-| `SIGNALS_VERSION` | `1` |
+| Python reference `SIGNALS_VERSION` | `1` |
+| Rust API `SIGNALS_VERSION` | `2` |
 | signals max items (country/tz/auth) | 30 |
 | signals clause chars | 400 |
 | `MAX_TEXT_CHARS` | 60,000 |

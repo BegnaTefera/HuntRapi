@@ -268,6 +268,8 @@ async fn schema_matches_spec_and_jsonb_roundtrips() {
         }],
         auth: vec!["EU".into()],
         terms: vec!["c++".into(), "python".into()],
+        seniority: vec!["senior".into()],
+        experience_years_required: Some(5),
     };
 
     let job_id: i32 = sqlx::query_scalar(
@@ -298,15 +300,14 @@ async fn schema_matches_spec_and_jsonb_roundtrips() {
     assert_eq!(job.signals.as_ref(), Some(&signals));
     assert_eq!(job.raw_payload["apply_url"], json!("https://boards.greenhouse.io/acme/1"));
 
-    // The SQL backfill predicate used by the CLI must see our blob as current.
-    let current: bool = sqlx::query_scalar(
-        "SELECT coalesce(signals->>'v', '') = '1' FROM jobs WHERE id = $1",
-    )
-    .bind(job_id)
-    .fetch_one(&pool)
-    .await
-    .expect("check signals version predicate");
-    assert!(current, "signals->>'v' must be '1'");
+    // The SQL backfill predicate must see the current signal version.
+    let current: bool =
+        sqlx::query_scalar("SELECT coalesce(signals->>'v', '') = '2' FROM jobs WHERE id = $1")
+            .bind(job_id)
+            .fetch_one(&pool)
+            .await
+            .expect("check signals version predicate");
+    assert!(current, "signals->>'v' must be '2'");
 
     // --- native enum roundtrip through the typed model ---------------------
     let application_id: i32 = sqlx::query_scalar(

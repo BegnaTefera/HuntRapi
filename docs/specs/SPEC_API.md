@@ -376,11 +376,11 @@ Behavior:
 ### 5.5 `GET /profile` — auth: bearer — `200`, `response_model=ProfileRead`
 Reads the user's `profile` row. If absent, all defaults. `ProfileRead` fields (snake_case, exact):
 ```json
-{"skills": [], "target_roles": [], "seniority": null, "country": null, "timezones": [],
+{"skills": [], "target_roles": [], "seniority": null, "years_experience": null, "country": null, "timezones": [],
  "work_authorizations": [], "allowed_seniority": [], "custom_title_keywords": [],
  "full_name": null, "headline": null, "summary": null, "projects": []}
 ```
-- `skills`, `target_roles`, `seniority` come from dedicated columns; the rest from the JSONB `preferences` dict with keys `country`, `timezones` (default `[]`), `work_authorizations` (`[]`), `allowed_seniority` (`[]`), `custom_title_keywords` (`[]`), `full_name`, `headline`, `summary`, `projects` (`[]`).
+- `skills`, `target_roles`, `seniority` come from dedicated columns; the rest from the JSONB `preferences` dict with keys `years_experience`, `country`, `timezones` (default `[]`), `work_authorizations` (`[]`), `allowed_seniority` (`[]`), `custom_title_keywords` (`[]`), `full_name`, `headline`, `summary`, `projects` (`[]`).
 
 ### 5.6 `PUT /profile` — auth: bearer — `200`, `response_model=ProfileRead`
 Body `ProfileUpdate` (same fields as `ProfileRead`):
@@ -389,6 +389,7 @@ Body `ProfileUpdate` (same fields as `ProfileRead`):
 | `skills` | list[str] | `default_factory=list`, `max_length=100` (list length) |
 | `target_roles` | list[str] | `default_factory=list`, `max_length=30` |
 | `seniority` | str \| null | `None` |
+| `years_experience` | int \| null | optional; 0..80; omitted keeps stored value, `null` clears it |
 | `country` | str \| null | `None` |
 | `timezones` | list[str] | `default_factory=list`, `max_length=30` |
 | `work_authorizations` | list[str] | `default_factory=list`, `max_length=30` |
@@ -406,7 +407,7 @@ Behavior (upsert; creates the profile row if absent):
 2. Keywords = `payload.custom_title_keywords + legacy_text`; each `item.strip()[:60]`; deduped case-insensitively; stored as `preferences["custom_title_keywords"]`.
 3. Columns: `skills = payload.skills`, `target_roles = known_keys`, `seniority = payload.seniority`.
 4. `preferences` updated with `country`, `timezones`, `work_authorizations`, `allowed_seniority`, `custom_title_keywords` — **always overwritten** with the request values.
-5. **Partial-update semantics**: `full_name`, `headline`, `summary` and `projects` are only written when the client **sent** the field (pydantic `model_fields_set`); omitted fields keep their stored value (older clients can't erase them). `projects` are stored as `[{"name","description","url"}]` dicts.
+5. **Partial-update semantics**: `years_experience`, `full_name`, `headline`, `summary` and `projects` are only written when the client **sent** the field; omitted fields keep their stored value. Explicit `years_experience: null` clears it. `projects` are stored as `[{"name","description","url"}]` dicts.
 6. Commit, refresh, return `ProfileRead` (same shape as GET).
 
 ### 5.7 `GET /stats` — auth: bearer — `200`, `response_model=DashboardStats`
@@ -427,15 +428,16 @@ Sources ordered by `source` ascending.
 
 ### 5.9 Scoring (affects `score` and `score_reasons` bytes in responses)
 `score_job(job, profile) -> (score 0..100, reasons list[str])`:
-- Stored `signals` JSONB (per job, computed at collection time by `extract_signals`, `{"v": 1, "country": [...], "tz": [{"c": clause, "z": [zones]}], "auth": [...], "terms": [...]}`). If `signals["v"] != 1` or missing and description is available → recompute from text.
+- Stored `signals` JSONB (per job, computed from listing text by `extract_signals`, `{"v": 2, "country": [...], "tz": [{"c": clause, "z": [zones]}], "auth": [...], "terms": [...], "seniority": [...], "experience_years_required": int|null}`). Version-1 blobs are refreshed from job text when dashboard rankings are built.
 - Exclusion reasons (score 0, verbatim strings, in this order):
   1. title doesn't match selected role types / keywords → `"excluded: title does not match your selected role types"`
-  2. disallowed seniority words in title (senior|staff|principal|lead, or job.seniority in that set) minus `allowed_seniority` → `"excluded: seniority not allowed (" + ", ".join(sorted(levels)) + ")"`
-  3. profile country set and job has country-restriction clauses, none matching → `"excluded: country restriction does not include your country"`
-  4. profile timezones set and a timezone clause's mentioned zones don't intersect → `"excluded: timezone restriction does not match your timezones"`
-  5. profile work_authorizations set and a required region doesn't match → `"excluded: work-authorization requirement is not in your profile"`
+  2. disallowed seniority words in the title, explicit description signals, exact seniority tags, or `job.seniority` (senior|staff|principal|lead), minus `allowed_seniority` → `"excluded: seniority not allowed (" + ", ".join(sorted(levels)) + ")"`
+  3. when both candidate experience and a minimum requirement in the description or tags are known, required years exceed candidate years → `"excluded: experience requirement exceeds your experience (N years required, M years available)"`
+  4. profile country set and job has country-restriction clauses, none matching → `"excluded: country restriction does not include your country"`
+  5. profile timezones set and a timezone clause's mentioned zones don't intersect → `"excluded: timezone restriction does not match your timezones"`
+  6. profile work_authorizations set and a required region doesn't match → `"excluded: work-authorization requirement is not in your profile"`
 - Otherwise additive: role match `+35` (reason `"role match"`); tech-stack ∩ job tags overlap `+min(30, 10*n)` (reason `"tech overlap: <a, b>"` sorted, comma-space joined); remote-friendly `+15` (reason `"remote-friendly"`; job.remote flag or "remote" in location); plus `min(10, 2*n)` silent points for profile skills mentioned in stored signal terms/description. Clamp to 0..100.
-- Dashboard scoring profile: `preferred_roles = profile.target_roles` (empty = every tech role), `custom_title_keywords` from preferences, `tech_stack = {s.casefold() for s in profile.skills}`, `allowed_seniority`, `country`, `timezones`, `work_authorizations` from preferences; `remote_only = True` (hardcoded), `years_experience = 4` (unused in scoring).
+- Dashboard scoring profile: `preferred_roles = profile.target_roles` (empty = every tech role), `custom_title_keywords` from preferences, `tech_stack = {s.casefold() for s in profile.skills}`, `allowed_seniority`, `country`, `timezones`, `work_authorizations` from preferences, and optional `years_experience`; `remote_only = True` (hardcoded). Unknown candidate experience does not exclude jobs.
 
 ---
 

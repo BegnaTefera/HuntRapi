@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::services::roles;
 
-pub const SIGNALS_VERSION: u32 = 1;
+pub const SIGNALS_VERSION: u32 = 2;
 const MAX_ITEMS: usize = 30;
 const MAX_CLAUSE_CHARS: usize = 400;
 
@@ -38,6 +38,28 @@ static SENIORITY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .case_insensitive(true)
         .build()
         .expect("seniority regex")
+});
+static DESCRIPTION_SENIORITY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r"\b(senior|staff|principal|lead)(?:[- ]level|[- ]role|[- ]position)\b|\b(?:seniority(?:\s+level)?|role\s+level|experience\s+level)\s*[:=-]\s*(senior|staff|principal|lead)\b|\b(senior|staff|principal|lead)\s+(?:[a-z-]+\s+){0,2}(?:engineer|developer|designer|architect|scientist|analyst|manager)\b",
+    )
+    .case_insensitive(true)
+    .build()
+    .expect("description seniority regex")
+});
+static EXPERIENCE_YEARS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r"\b(?:(?:at\s+least|minimum(?:\s+of)?|a\s+minimum\s+of)\s+)?(\d{1,2})(?:\s*(?:\+|plus))?(?:\s*(?:-|–|—|to)\s*\d{1,2})?\s*(?:years?|yrs?)\b[^.;\n]{0,60}\bexperience\b",
+    )
+    .case_insensitive(true)
+    .build()
+    .expect("experience years regex")
+});
+static OPTIONAL_EXPERIENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"\b(?:preferred|preferably|nice\s+to\s+have|bonus|advantage)\b")
+        .case_insensitive(true)
+        .build()
+        .expect("optional experience regex")
 });
 // Compiled with re.I; `(?-i:...)` keeps the short country codes uppercase-only.
 static COUNTRY_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -117,6 +139,10 @@ pub struct Signals {
     pub auth: Vec<String>,
     #[serde(default)]
     pub terms: Vec<String>,
+    #[serde(default)]
+    pub seniority: Vec<String>,
+    #[serde(default)]
+    pub experience_years_required: Option<i32>,
 }
 
 impl Default for Signals {
@@ -127,6 +153,8 @@ impl Default for Signals {
             tz: Vec::new(),
             auth: Vec::new(),
             terms: Vec::new(),
+            seniority: Vec::new(),
+            experience_years_required: None,
         }
     }
 }
@@ -155,7 +183,7 @@ pub struct Profile {
     pub preferred_roles: Vec<String>,
     pub custom_title_keywords: Vec<String>,
     pub tech_stack: BTreeSet<String>,
-    pub years_experience: i32,
+    pub years_experience: Option<i32>,
     pub remote_only: bool,
     pub allowed_seniority: BTreeSet<String>,
     pub country: Option<String>,
@@ -172,7 +200,7 @@ impl Default for Profile {
                 .into_iter()
                 .map(String::from)
                 .collect(),
-            years_experience: 4,
+            years_experience: None,
             remote_only: true,
             allowed_seniority: BTreeSet::new(),
             country: None,
@@ -262,6 +290,29 @@ fn truncate_chars(value: &str, limit: usize) -> String {
     value.chars().take(limit).collect()
 }
 
+fn experience_clause_is_optional(text: &str, start: usize, end: usize) -> bool {
+    let clause_start = text[..start]
+        .rfind(|character| matches!(character, '.' | ';' | '!' | '\n'))
+        .map_or(0, |index| index + 1);
+    let clause_end = text[end..]
+        .find(|character| matches!(character, '.' | ';' | '!' | '\n'))
+        .map_or(text.len(), |index| end + index);
+    OPTIONAL_EXPERIENCE_RE.is_match(&text[clause_start..clause_end])
+}
+
+fn minimum_experience_years(text: &str) -> Option<i32> {
+    EXPERIENCE_YEARS_RE
+        .captures_iter(text)
+        .filter_map(|captures| {
+            let whole_match = captures.get(0)?;
+            if experience_clause_is_optional(text, whole_match.start(), whole_match.end()) {
+                return None;
+            }
+            captures.get(1)?.as_str().parse::<i32>().ok()
+        })
+        .max()
+}
+
 // ---------------------------------------------------------------------------
 // Signal extraction (the slow, cached part)
 // ---------------------------------------------------------------------------
@@ -328,6 +379,18 @@ pub fn extract_signals(
             .collect(),
         None => BTreeSet::new(),
     };
+    let seniority: BTreeSet<String> = DESCRIPTION_SENIORITY_RE
+        .captures_iter(&text)
+        .filter_map(|captures| {
+            captures
+                .iter()
+                .skip(1)
+                .flatten()
+                .next()
+                .map(|value| value.as_str().to_lowercase())
+        })
+        .collect();
+    let experience_years_required = minimum_experience_years(&text);
 
     country.truncate(MAX_ITEMS);
     tz.truncate(MAX_ITEMS);
@@ -345,6 +408,8 @@ pub fn extract_signals(
             .map(|item| truncate_chars(&item, MAX_CLAUSE_CHARS))
             .collect(),
         terms: terms.into_iter().collect(),
+        seniority: seniority.into_iter().collect(),
+        experience_years_required,
     }
 }
 
@@ -377,6 +442,13 @@ fn eligibility_reasons(job: &JobInput<'_>, profile: &Profile, signals: &Signals)
     ) {
         title_levels.insert(job_seniority);
     }
+    title_levels.extend(signals.seniority.iter().cloned());
+    for tag in job.skills {
+        let level = tag.trim().to_lowercase();
+        if matches!(level.as_str(), "senior" | "staff" | "principal" | "lead") {
+            title_levels.insert(level);
+        }
+    }
     let disallowed: Vec<String> = title_levels
         .difference(&allowed_seniority)
         .cloned()
@@ -386,6 +458,22 @@ fn eligibility_reasons(job: &JobInput<'_>, profile: &Profile, signals: &Signals)
             "excluded: seniority not allowed ({})",
             disallowed.join(", ")
         ));
+    }
+    let required_experience = signals
+        .experience_years_required
+        .into_iter()
+        .chain(
+            job.skills
+                .iter()
+                .filter_map(|tag| minimum_experience_years(tag)),
+        )
+        .max();
+    if let (Some(required), Some(available)) = (required_experience, profile.years_experience) {
+        if required > available {
+            reasons.push(format!(
+                "excluded: experience requirement exceeds your experience ({required} years required, {available} years available)"
+            ));
+        }
     }
 
     if let Some(country) = profile.country.as_deref().filter(|value| !value.is_empty()) {
@@ -440,6 +528,7 @@ pub fn score_job(job: &JobInput<'_>, profile: &Profile) -> (i32, Vec<String>) {
     let computed_extra: String;
     let (signals, extra_text): (&Signals, &str) = match job.signals {
         Some(stored) if stored.is_current() => (stored, ""),
+        Some(stored) if stored.v == 1 && job.description.is_none() => (stored, ""),
         _ => match job.description {
             None => {
                 computed_signals = Signals::default();
@@ -707,6 +796,92 @@ mod tests {
     }
 
     #[test]
+    fn description_seniority_and_experience_requirements_affect_eligibility() {
+        let description =
+            "This is a senior-level role requiring 5+ years of software engineering experience.";
+        let signals = extract_signals(Some("Backend Engineer"), Some("Remote"), Some(description));
+        assert_eq!(signals.seniority, vec!["senior"]);
+        assert_eq!(signals.experience_years_required, Some(5));
+
+        let job = JobInput {
+            title: Some("Backend Engineer"),
+            description: Some(description),
+            location: Some("Remote"),
+            signals: Some(&signals),
+            ..Default::default()
+        };
+        let mut profile = Profile {
+            years_experience: Some(4),
+            ..Profile::default()
+        };
+        profile.allowed_seniority.insert("senior".into());
+
+        let (score, reasons) = score_job(&job, &profile);
+        assert_eq!(score, 0);
+        assert!(reasons.contains(
+            &"excluded: experience requirement exceeds your experience (5 years required, 4 years available)"
+                .to_string()
+        ));
+
+        profile.years_experience = Some(5);
+        assert!(score_job(&job, &profile).0 > 0);
+
+        assert_eq!(
+            extract_signals(
+                Some("Backend Engineer"),
+                Some("Remote"),
+                Some("3-5 years of experience required; 8 years preferred.")
+            )
+            .experience_years_required,
+            Some(3)
+        );
+
+        let tags = skill_vec(&["5+ years of experience"]);
+        let tag_job = JobInput {
+            title: Some("Backend Engineer"),
+            description: Some("Remote role."),
+            location: Some("Remote"),
+            skills: &tags,
+            ..Default::default()
+        };
+        profile.years_experience = Some(4);
+        assert_eq!(score_job(&tag_job, &profile).0, 0);
+    }
+
+    #[test]
+    fn description_seniority_is_checked_when_not_allowed() {
+        let description = "Seniority level: staff. Build backend services.";
+        let signals = extract_signals(Some("Backend Engineer"), Some("Remote"), Some(description));
+        let job = JobInput {
+            title: Some("Backend Engineer"),
+            description: Some(description),
+            location: Some("Remote"),
+            signals: Some(&signals),
+            ..Default::default()
+        };
+
+        let (score, reasons) = score_job(&job, &Profile::default());
+        assert_eq!(score, 0);
+        assert!(reasons.contains(&"excluded: seniority not allowed (staff)".to_string()));
+    }
+
+    #[test]
+    fn exact_seniority_tags_are_checked() {
+        let tags = skill_vec(&["senior"]);
+        let job = JobInput {
+            title: Some("Backend Engineer"),
+            description: Some("Remote role."),
+            location: Some("Remote"),
+            skills: &tags,
+            ..Default::default()
+        };
+
+        let (score, reasons) = score_job(&job, &Profile::default());
+        assert_eq!(score, 0);
+        assert!(reasons.contains(&"excluded: seniority not allowed (senior)".to_string()));
+    }
+
+    #[test]
     fn country_restriction_exclusion() {
         let job = JobInput {
             title: Some("Backend Engineer"),
@@ -829,7 +1004,7 @@ mod tests {
     fn current_stored_signals_skip_text_rules() {
         // Description contains a country restriction, but the stored signals say
         // there is none — the stored signals are authoritative (fast path).
-        let stored = json!({"v": 1, "country": [], "tz": [], "auth": [], "terms": ["python"]});
+        let stored = json!({"v": 2, "country": [], "tz": [], "auth": [], "terms": ["python"]});
         let signals: Signals = serde_json::from_value(stored.clone()).expect("signals");
         assert!(signals_are_current(&stored));
 
@@ -853,9 +1028,10 @@ mod tests {
 
     #[test]
     fn signals_are_current_requires_object_and_version() {
-        assert!(signals_are_current(&json!({"v": 1})));
+        assert!(signals_are_current(&json!({"v": 2})));
+        assert!(!signals_are_current(&json!({"v": 1})));
         assert!(!signals_are_current(&json!({"v": 0})));
-        assert!(!signals_are_current(&json!({"v": "1"})));
+        assert!(!signals_are_current(&json!({"v": "2"})));
         assert!(!signals_are_current(&json!([1])));
         assert!(!signals_are_current(&Value::Null));
     }

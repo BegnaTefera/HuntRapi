@@ -604,23 +604,24 @@ Call-outs the Rust layer must preserve:
   (`app/services/job_scorer.py`); exact shape:
   ```json
   {
-    "v": 1,                        // SIGNALS_VERSION = 1 (integer)
+    "v": 2,                        // Rust API SIGNALS_VERSION = 2 (integer)
     "country": ["…"],              // up to 30 clause strings, each ≤ 400 chars
     "tz":     [{"c": "…", "z": ["utc", "gmt+2"]}],  // ≤ 30 items; c ≤ 400 chars; z = sorted lowercase zone tokens
     "auth":   ["…"],               // ≤ 30 region strings, ≤ 400 chars each
-    "terms":  ["c++", "python"]    // normalized (casefolded, whitespace→single space) skill terms
-                                   // found in the description; deduped and sorted; NOT length-capped
-                                   // (bounded by the skill vocabulary)
+    "terms":  ["c++", "python"],   // normalized skill terms found in the description
+    "seniority": ["senior"],      // explicit role-level terms found in listing text
+    "experience_years_required": 5 // highest numeric minimum detected, or null
   }
   ```
-  "Current" signals are recognized by `signals.get("v") == 1`; the SQL backfill predicate is
-  `coalesce(jobs.signals->>'v','') <> '1'` (matches SQL NULL, JSON `null`, and older versions).
-- **`profile.preferences`** — keys written/read by the app: `country` (str|null),
+  "Current" Rust signals are recognized by `signals.get("v") == 2`; older versions are refreshed
+  from job text when dashboard rankings are built.
+- **`profile.preferences`** — keys written/read by the app: `years_experience` (int|null),
+  `country` (str|null),
   `timezones` (list[str]), `work_authorizations` (list[str]), `allowed_seniority` (list[str]),
   `custom_title_keywords` (list[str], ≤ 60 chars each, case-insensitive dedupe),
   `full_name`, `headline`, `summary` (str|null), `projects` (list of
-  `{name, description, url}`). Only `full_name`/`headline`/`summary`/`projects` are updated
-  conditionally (only when the client sends them); the rest are replaced wholesale on PUT
+  `{name, description, url}`). `years_experience` and the draft fields are updated conditionally
+  (only when the client sends them); the other preference values are replaced wholesale on PUT
   /profile. `custom_title_keywords` is also read directly by the notification matcher.
 - **`documents.answers`** — `{ "items": { "<question>": "<answer>" }, "generated_by": "<str>",
   "warnings": ["<str>"] }`. Reads use `stored.get("items") or {}` so a legacy/empty dict is safe.
@@ -704,10 +705,9 @@ All INTEGER PKs are sequence-backed; raw SQL inserts with explicit `id` require 
 
 ### 5.5 Backfill/lazy-fill behaviors to replicate
 
-- Missing/old `jobs.signals` are filled lazily in three places: collector sync (reuses stored
-  signals when title/location/description are unchanged), `GET /jobs/{id}` (compute + `db.commit()`
-  so the row keeps them), and CLI `backfill-signals` (batches of 200, oldest `id` first, commits
-  per batch, `WHERE coalesce(signals->>'v','') <> '1'`).
+- Missing/old `jobs.signals` are filled lazily in four places: collector sync (reuses stored
+  signals when title/location/description are unchanged), dashboard ranking (refreshes stale
+  signals in batches of 100), `GET /jobs/{id}` (compute + persist), and CLI `backfill-signals`.
 - `jobs.is_active` is a per-collector snapshot flag: rows of that company/source not seen in the
   snapshot get `is_active=False` (only when the snapshot is "complete" for board scrapers).
 - `discovery_candidates` retry windows: `reason='no matching tech roles'` retried after 30 days,

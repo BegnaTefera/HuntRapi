@@ -250,6 +250,7 @@ pub struct ProfileRead {
     pub skills: Vec<String>,
     pub target_roles: Vec<String>,
     pub seniority: Option<String>,
+    pub years_experience: Option<i32>,
     pub country: Option<String>,
     pub timezones: Vec<String>,
     pub work_authorizations: Vec<String>,
@@ -261,12 +262,11 @@ pub struct ProfileRead {
     pub projects: Vec<ProfileProject>,
 }
 
-/// Sentinel for pydantic `model_fields_set` (§5.6 step 5, §13.10): only
-/// `full_name`/`headline`/`summary`/`projects` are written when the client SENT them.
+/// Sentinel for optional profile updates: omitted values keep stored preferences.
 ///
 /// * absent        -> [`MaybeField::Missing`] (keep stored value)
 /// * `null`        -> [`MaybeField::Null`]    (store `null`)
-/// * string/array  -> [`MaybeField::Value`]
+/// * scalar/list   -> [`MaybeField::Value`]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MaybeField<T> {
     Missing,
@@ -294,7 +294,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for MaybeField<T> {
 
 /// `ProfileUpdate` (§5.6). List caps: skills 100, target_roles 30, timezones 30,
 /// work_authorizations 30, allowed_seniority 10, custom_title_keywords 20, projects 10.
-/// `full_name` <=200, `headline` <=300, `summary` <=1200.
+/// years_experience 0..=80; `full_name` <=200, `headline` <=300, `summary` <=1200.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProfileUpdate {
     #[serde(default)]
@@ -303,6 +303,9 @@ pub struct ProfileUpdate {
     pub target_roles: Vec<String>,
     #[serde(default)]
     pub seniority: Option<String>,
+    /// Partial update: omitted -> keep; explicit null -> clear.
+    #[serde(default)]
+    pub years_experience: MaybeField<i32>,
     #[serde(default)]
     pub country: Option<String>,
     #[serde(default)]
@@ -745,6 +748,15 @@ async fn put_profile(
         json!(&payload.allowed_seniority),
     );
     map.insert("custom_title_keywords".into(), json!(keywords));
+    match payload.years_experience {
+        MaybeField::Missing => {}
+        MaybeField::Null => {
+            map.insert("years_experience".into(), Value::Null);
+        }
+        MaybeField::Value(value) => {
+            map.insert("years_experience".into(), json!(value));
+        }
+    }
     set_optional_preference(map, "full_name", payload.full_name);
     set_optional_preference(map, "headline", payload.headline);
     set_optional_preference(map, "summary", payload.summary);
@@ -857,6 +869,14 @@ struct JobListRow {
 }
 
 #[derive(Debug, FromRow)]
+struct StaleSignalRow {
+    id: i32,
+    title: String,
+    location_text: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Debug, FromRow)]
 struct JobDetailRow {
     #[sqlx(flatten)]
     job: Job,
@@ -890,7 +910,7 @@ async fn ranked_jobs_for_user(
 
     let profile = load_profile(pool, user_id).await?;
     let scoring_profile = scoring_profile(profile.as_ref());
-    let rows = sqlx::query_as::<_, JobListRow>(
+    let mut rows = sqlx::query_as::<_, JobListRow>(
         "SELECT j.id, j.title, j.source, j.url, j.company_id, j.location_text, j.seniority, \
                 j.tags, j.posted_at, j.first_seen_at, j.signals, c.name AS company_name, \
                 a.status::text AS application_status \
@@ -906,6 +926,7 @@ async fn ranked_jobs_for_user(
         tracing::error!(%error, user_id, "failed to query dashboard jobs");
         AppError::internal("failed to query jobs")
     })?;
+    refresh_stale_signals(pool, &mut rows).await?;
 
     let mut ranked = rows
         .into_iter()
@@ -1002,6 +1023,10 @@ fn profile_read(record: Option<&ProfileRow>) -> ProfileRead {
             })
             .unwrap_or_default()
     };
+    let years_experience = preferences
+        .get("years_experience")
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok());
     let projects = preferences
         .get("projects")
         .and_then(Value::as_array)
@@ -1033,6 +1058,7 @@ fn profile_read(record: Option<&ProfileRow>) -> ProfileRead {
             .map(|row| row.target_roles.clone())
             .unwrap_or_default(),
         seniority: record.and_then(|row| row.seniority.clone()),
+        years_experience,
         country: get_string("country"),
         timezones: get_strings("timezones"),
         work_authorizations: get_strings("work_authorizations"),
@@ -1055,6 +1081,7 @@ fn scoring_profile(record: Option<&ProfileRow>) -> scoring::Profile {
             .into_iter()
             .map(|skill| skill.to_lowercase())
             .collect::<BTreeSet<_>>(),
+        years_experience: profile.years_experience,
         allowed_seniority: profile
             .allowed_seniority
             .into_iter()
@@ -1073,12 +1100,29 @@ fn current_signals(
     location: Option<&str>,
     description: Option<&str>,
 ) -> scoring::Signals {
-    if let Some(value) = stored.filter(scoring::signals_are_current) {
-        if let Ok(signals) = serde_json::from_value(value) {
+    if let Some(value) = stored
+        .as_ref()
+        .filter(|value| scoring::signals_are_current(value))
+    {
+        if let Ok(signals) = serde_json::from_value(value.clone()) {
             return signals;
         }
     }
-    scoring::extract_signals(title, location, description)
+
+    let mut signals = scoring::extract_signals(title, location, description);
+    if description.map_or(true, str::is_empty) {
+        if let Some(value) = stored {
+            if let Ok(legacy) = serde_json::from_value::<scoring::Signals>(value) {
+                if legacy.v == 1 {
+                    signals.country = legacy.country;
+                    signals.tz = legacy.tz;
+                    signals.auth = legacy.auth;
+                    signals.terms = legacy.terms;
+                }
+            }
+        }
+    }
+    signals
 }
 
 fn score_list_row(row: &JobListRow, profile: &scoring::Profile) -> (i32, Vec<String>) {
@@ -1099,6 +1143,81 @@ fn score_list_row(row: &JobListRow, profile: &scoring::Profile) -> (i32, Vec<Str
         },
         profile,
     )
+}
+
+async fn refresh_stale_signals(
+    pool: &sqlx::PgPool,
+    rows: &mut [JobListRow],
+) -> Result<(), AppError> {
+    const BATCH_SIZE: usize = 100;
+
+    let stored_signals: HashMap<i32, Value> = rows
+        .iter()
+        .filter_map(|row| row.signals.clone().map(|signals| (row.id, signals)))
+        .collect();
+    let stale_ids: Vec<i32> = rows
+        .iter()
+        .filter(|row| {
+            row.signals
+                .as_ref()
+                .map_or(true, |value| !scoring::signals_are_current(value))
+        })
+        .map(|row| row.id)
+        .collect();
+    let mut refreshed = HashMap::new();
+
+    for batch in stale_ids.chunks(BATCH_SIZE) {
+        let stale_rows = sqlx::query_as::<_, StaleSignalRow>(
+            "SELECT id, title, location_text, description FROM jobs WHERE id = ANY($1)",
+        )
+        .bind(batch)
+        .fetch_all(pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "failed to load jobs for signal refresh");
+            AppError::internal("failed to refresh job signals")
+        })?;
+
+        let mut updates = Vec::with_capacity(stale_rows.len());
+        for stale in stale_rows {
+            let signals = current_signals(
+                stored_signals.get(&stale.id).cloned(),
+                Some(&stale.title),
+                stale.location_text.as_deref(),
+                stale.description.as_deref(),
+            );
+            let value = serde_json::to_value(signals)
+                .map_err(|_| AppError::internal("failed to serialize job signals"))?;
+            updates.push(json!({"id": stale.id, "signals": value}));
+            refreshed.insert(stale.id, value);
+        }
+
+        if !updates.is_empty() {
+            let payload = serde_json::to_value(updates)
+                .map_err(|_| AppError::internal("failed to serialize job signals"))?;
+            sqlx::query(
+                "UPDATE jobs AS job SET signals = updates.signals \
+                 FROM jsonb_to_recordset($1) AS updates(id INTEGER, signals JSONB) \
+                 WHERE job.id = updates.id \
+                   AND COALESCE(job.signals->>'v', '') <> $2",
+            )
+            .bind(sqlx::types::Json(payload))
+            .bind(scoring::SIGNALS_VERSION.to_string())
+            .execute(pool)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "failed to persist refreshed job signals");
+                AppError::internal("failed to refresh job signals")
+            })?;
+        }
+    }
+
+    for row in rows {
+        if let Some(signals) = refreshed.remove(&row.id) {
+            row.signals = Some(signals);
+        }
+    }
+    Ok(())
 }
 
 fn score_job_entity(
@@ -1153,6 +1272,10 @@ fn validate_profile(payload: &ProfileUpdate) -> Result<(), AppError> {
         && payload.work_authorizations.len() <= 30
         && payload.allowed_seniority.len() <= 10
         && payload.custom_title_keywords.len() <= 20
+        && match &payload.years_experience {
+            MaybeField::Value(value) => (0..=80).contains(value),
+            MaybeField::Missing | MaybeField::Null => true,
+        }
         && string_field_within(&payload.full_name, 200)
         && string_field_within(&payload.headline, 300)
         && string_field_within(&payload.summary, 1200)
@@ -1173,7 +1296,7 @@ fn validate_profile(payload: &ProfileUpdate) -> Result<(), AppError> {
     } else {
         Err(AppError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "profile fields exceed their allowed lengths",
+            "profile fields exceed their allowed limits",
         ))
     }
 }
@@ -1269,5 +1392,51 @@ mod ranked_jobs_tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].row.id, 2);
         assert_eq!(excluded_count, 1);
+    }
+
+    #[test]
+    fn profile_years_experience_is_optional_and_bounded() {
+        let omitted: ProfileUpdate = serde_json::from_value(json!({})).unwrap();
+        assert!(matches!(omitted.years_experience, MaybeField::Missing));
+        assert!(validate_profile(&omitted).is_ok());
+
+        let cleared: ProfileUpdate =
+            serde_json::from_value(json!({"years_experience": null})).unwrap();
+        assert!(matches!(cleared.years_experience, MaybeField::Null));
+        assert!(validate_profile(&cleared).is_ok());
+
+        for value in [0, 80] {
+            let profile: ProfileUpdate =
+                serde_json::from_value(json!({"years_experience": value})).unwrap();
+            assert!(validate_profile(&profile).is_ok());
+        }
+        for value in [-1, 81] {
+            let profile: ProfileUpdate =
+                serde_json::from_value(json!({"years_experience": value})).unwrap();
+            assert_eq!(
+                validate_profile(&profile).unwrap_err().status,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+    }
+
+    #[test]
+    fn stale_signals_keep_legacy_restrictions_when_description_is_missing() {
+        let signals = current_signals(
+            Some(json!({
+                "v": 1,
+                "country": ["Germany"],
+                "tz": [],
+                "auth": [],
+                "terms": ["python"]
+            })),
+            Some("Backend Engineer"),
+            Some("Remote"),
+            None,
+        );
+
+        assert_eq!(signals.v, scoring::SIGNALS_VERSION);
+        assert_eq!(signals.country, vec!["Germany"]);
+        assert_eq!(signals.terms, vec!["python"]);
     }
 }

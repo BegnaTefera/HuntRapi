@@ -121,19 +121,16 @@ impl FromStr for ApplicationStatus {
 // §5.1 typed JSONB payloads
 // ---------------------------------------------------------------------------
 
-/// `SIGNALS_VERSION` from `app/services/job_scorer.py`; a JSONB blob is
-/// "current" only when `signals->>'v' == '1'` (§5.5).
-pub const SIGNALS_VERSION: i32 = 1;
+/// Current stored job-signal shape; older blobs are recomputed by the dashboard.
+pub const SIGNALS_VERSION: i32 = 2;
 
 fn default_signals_version() -> i32 {
-    SIGNALS_VERSION
+    1
 }
 
 /// `jobs.signals` — user-independent text facts extracted from a description.
 ///
-/// Exact stored shape:
-/// `{"v":1,"country":[...],"tz":[{"c":"...","z":["utc","gmt+2"]}],
-///   "auth":[...],"terms":[...]}`
+/// Exact stored shape includes extracted seniority and minimum experience requirements.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signals {
     #[serde(default = "default_signals_version")]
@@ -150,6 +147,12 @@ pub struct Signals {
     /// Normalized (casefolded) skill vocabulary terms; deduped and sorted.
     #[serde(default)]
     pub terms: Vec<String>,
+    /// Explicit seniority phrases found in the title or description.
+    #[serde(default)]
+    pub seniority: Vec<String>,
+    /// Lowest stated years-of-experience threshold, when one is found.
+    #[serde(default)]
+    pub experience_years_required: Option<i32>,
 }
 
 impl Default for Signals {
@@ -160,6 +163,8 @@ impl Default for Signals {
             tz: Vec::new(),
             auth: Vec::new(),
             terms: Vec::new(),
+            seniority: Vec::new(),
+            experience_years_required: None,
         }
     }
 }
@@ -571,7 +576,7 @@ mod tests {
     #[test]
     fn signals_shape_matches_the_stored_jsonb_contract() {
         let signals = Signals {
-            v: 1,
+            v: 2,
             country: vec!["Germany".into()],
             tz: vec![TimezoneSignal {
                 c: "Europe/Berlin".into(),
@@ -579,29 +584,42 @@ mod tests {
             }],
             auth: vec!["EU".into()],
             terms: vec!["c++".into(), "python".into()],
+            seniority: vec!["senior".into()],
+            experience_years_required: Some(5),
         };
 
         let value = serde_json::to_value(&signals).unwrap();
         assert_eq!(
             value,
             json!({
-                "v": 1,
+                "v": 2,
                 "country": ["Germany"],
                 "tz": [{"c": "Europe/Berlin", "z": ["gmt+1", "utc"]}],
                 "auth": ["EU"],
-                "terms": ["c++", "python"]
+                "terms": ["c++", "python"],
+                "seniority": ["senior"],
+                "experience_years_required": 5
             })
         );
 
-        // Empty vectors stay present (Python always writes all five keys).
+        // Empty vectors stay present; optional experience stays null.
         assert_eq!(
             serde_json::to_value(Signals::default()).unwrap(),
-            json!({"v": 1, "country": [], "tz": [], "auth": [], "terms": []})
+            json!({
+                "v": 2,
+                "country": [],
+                "tz": [],
+                "auth": [],
+                "terms": [],
+                "seniority": [],
+                "experience_years_required": null
+            })
         );
 
-        // Missing optional keys decode to empty collections, v defaults to 1.
+        // Legacy blobs decode but remain stale so callers recompute them.
         let legacy: Signals = serde_json::from_value(json!({"terms": ["rust"]})).unwrap();
-        assert_eq!(legacy.v, SIGNALS_VERSION);
+        assert_eq!(legacy.v, 1);
+        assert!(!legacy.is_current());
         assert!(legacy.country.is_empty());
         assert_eq!(legacy.terms, vec!["rust"]);
     }
