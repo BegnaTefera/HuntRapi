@@ -117,15 +117,25 @@ pub static ROLE_FAMILIES: &[RoleFamily] = &[
         label: "Machine learning and AI",
         patterns: &[
             // rf"\b{AI_TERM}\b[\w\s/,&-]{{0,20}}?\b{PERSON}\b"
-            r"\b(?:ai|ml|machine learning|deep learning|nlp|llm|computer vision|generative ai|genai|data science)\b[\w\s/,&-]{0,20}?\b(?:engineer|developer|scientist|researcher|architect|specialist|lead)\b",
+            r"\b(?:ai|artificial intelligence|ml|machine learning|deep learning|nlp|llm|computer vision|generative ai|genai|rlhf|data science)\b[\w\s/,&-]{0,20}?\b(?:engineer|developer|scientist|researcher|architect|specialist|lead|trainer|evaluator|tester|rater|annotator|labeler|auditor|reviewer|moderator|validator|red teamer|quality analyst|test analyst|data curator)\b",
             // rf"\b(?:engineer|scientist|researcher)\b[\w\s/,&-]{{0,15}}?\b{AI_TERM}\b"
-            r"\b(?:engineer|scientist|researcher)\b[\w\s/,&-]{0,15}?\b(?:ai|ml|machine learning|deep learning|nlp|llm|computer vision|generative ai|genai|data science)\b",
+            r"\b(?:engineer|scientist|researcher)\b[\w\s/,&-]{0,15}?\b(?:ai|artificial intelligence|ml|machine learning|deep learning|nlp|llm|computer vision|generative ai|genai|rlhf|data science)\b",
             r"\bapplied scientist\b",
             r"\bresearch (?:scientist|engineer)\b",
             r"\bmlops\b",
             r"\bprompt engineer",
+            r"\bdata (?:annotator|labeler|labeling specialist|annotation specialist)\b",
         ],
-        search_phrases: &["machine learning engineer", "ai engineer"],
+        search_phrases: &[
+            "machine learning engineer",
+            "ai engineer",
+            "ai trainer",
+            "ai evaluator",
+            "llm evaluator",
+            "ai data annotator",
+            "ai tester",
+            "ai red teamer",
+        ],
     },
     RoleFamily {
         key: "qa",
@@ -472,6 +482,16 @@ mod tests {
             matching_families("Machine Learning Engineer"),
             vec!["ml-ai"]
         );
+        for title in [
+            "AI Trainer",
+            "LLM Evaluator",
+            "AI Data Annotator",
+            "AI Quality Analyst",
+            "AI Red Teamer",
+            "Data Annotator",
+        ] {
+            assert_eq!(matching_families(title), vec!["ml-ai"], "{title}");
+        }
         assert_eq!(
             matching_families("React Native Developer"),
             vec!["mobile"],
@@ -540,9 +560,26 @@ mod tests {
     #[test]
     fn search_phrases_all_families_when_empty() {
         let phrases = search_phrases_for(&[]);
-        assert_eq!(phrases.len(), 36, "18 families x 2 phrases");
+        assert_eq!(
+            phrases.len(),
+            42,
+            "36 base phrases plus 6 AI training phrases"
+        );
         assert_eq!(phrases[0], "backend engineer");
         let chosen = search_phrases_for(&values(&["backend"]));
         assert_eq!(chosen, vec!["backend engineer", "backend developer"]);
+        assert_eq!(
+            search_phrases_for(&values(&["ml-ai"])),
+            vec![
+                "machine learning engineer",
+                "ai engineer",
+                "ai trainer",
+                "ai evaluator",
+                "llm evaluator",
+                "ai data annotator",
+                "ai tester",
+                "ai red teamer",
+            ]
+        );
     }
 }
