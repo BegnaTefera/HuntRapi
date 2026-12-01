@@ -17,12 +17,69 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use sqlx::FromRow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::error::AppError;
 use crate::models::{ApplicationStatusPayload, Job};
 use crate::services::{roles, scoring};
 use crate::state::AppState;
+
+const RANKED_JOBS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_RANKED_JOBS_CACHE_ENTRIES: usize = 8;
+
+struct RankedJob {
+    row: JobListRow,
+    score: i32,
+    reasons: Vec<String>,
+}
+
+struct CachedRankedJobs {
+    cached_at: Instant,
+    jobs: Arc<Vec<RankedJob>>,
+}
+
+static RANKED_JOBS_CACHE: LazyLock<Mutex<HashMap<i32, CachedRankedJobs>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_ranked_jobs(user_id: i32, now: Instant) -> Option<Arc<Vec<RankedJob>>> {
+    let mut cache = RANKED_JOBS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|_, entry| now.saturating_duration_since(entry.cached_at) < RANKED_JOBS_CACHE_TTL);
+    cache.get(&user_id).map(|entry| Arc::clone(&entry.jobs))
+}
+
+fn cache_ranked_jobs(user_id: i32, jobs: Arc<Vec<RankedJob>>, now: Instant) {
+    let mut cache = RANKED_JOBS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|_, entry| now.saturating_duration_since(entry.cached_at) < RANKED_JOBS_CACHE_TTL);
+    if !cache.contains_key(&user_id) && cache.len() >= MAX_RANKED_JOBS_CACHE_ENTRIES {
+        if let Some(oldest_user_id) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.cached_at)
+            .map(|(cached_user_id, _)| *cached_user_id)
+        {
+            cache.remove(&oldest_user_id);
+        }
+    }
+    cache.insert(
+        user_id,
+        CachedRankedJobs {
+            cached_at: now,
+            jobs,
+        },
+    );
+}
+
+fn invalidate_ranked_jobs(user_id: i32) {
+    RANKED_JOBS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&user_id);
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -330,84 +387,31 @@ async fn list_jobs(
         ));
     }
     let pool = state.require_db()?;
-    let profile = load_profile(pool, user.id).await?;
-    let scoring_profile = scoring_profile(profile.as_ref());
-    let rows = sqlx::query_as::<_, JobListRow>(
-        "SELECT j.id, j.title, j.source, j.url, j.company_id, j.location_text, j.seniority, \
-                j.tags, j.posted_at, j.first_seen_at, j.signals, c.name AS company_name, \
-                a.status::text AS application_status \
-         FROM jobs j \
-         LEFT JOIN companies c ON c.id = j.company_id \
-         LEFT JOIN applications a ON a.job_id = j.id AND a.user_id = $1 \
-         WHERE j.is_active = TRUE ORDER BY j.id",
-    )
-    .bind(user.id)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| {
-        tracing::error!(%error, user_id = user.id, "failed to query dashboard jobs");
-        AppError::internal("failed to query jobs")
-    })?;
-
+    let ranked_jobs = ranked_jobs_for_user(pool, user.id).await?;
     let today = Utc::now().date_naive();
-    let mut ranked = Vec::new();
-    let mut excluded_count = 0usize;
-    for row in rows {
-        if query
-            .source
-            .as_ref()
-            .is_some_and(|source| source != &row.source)
-            || query
-                .company_id
-                .is_some_and(|company| Some(company) != row.company_id.map(i64::from))
-            || query.seniority.as_ref().is_some_and(|seniority| {
-                row.seniority.as_deref().unwrap_or("").to_lowercase() != seniority.to_lowercase()
-            })
-            || (query.new_today && row.first_seen_at.date_naive() < today)
-            || (query.tracked && row.application_status.is_none())
-            || query
-                .status
-                .is_some_and(|status| row.application_status.as_deref() != Some(status.as_str()))
-        {
-            continue;
-        }
-        let score = score_list_row(&row, &scoring_profile);
-        if score.0 == 0 {
-            excluded_count += 1;
-        }
-        if query.include_excluded || query.tracked || score.0 > 0 {
-            ranked.push((row, score));
-        }
-    }
-    ranked.sort_by(|(left, left_score), (right, right_score)| {
-        right_score
-            .0
-            .cmp(&left_score.0)
-            .then_with(|| right.first_seen_at.cmp(&left.first_seen_at))
-    });
-
+    let (ranked, excluded_count) = filter_ranked_jobs(&ranked_jobs, &query, today);
     let total_count = ranked.len();
     let limit = query.limit.unwrap_or(if query.tracked { 500 } else { 50 }) as usize;
     let items = ranked
         .into_iter()
         .skip(query.offset as usize)
         .take(limit)
-        .map(|(row, (score, reasons))| JobDashboardRead {
-            id: i64::from(row.id),
-            title: row.title,
-            source: row.source,
-            url: row.url,
-            company: row.company_name,
-            company_id: row.company_id.map(i64::from),
-            location: row.location_text,
-            seniority: row.seniority,
+        .map(|job| JobDashboardRead {
+            id: i64::from(job.row.id),
+            title: job.row.title.clone(),
+            source: job.row.source.clone(),
+            url: job.row.url.clone(),
+            company: job.row.company_name.clone(),
+            company_id: job.row.company_id.map(i64::from),
+            location: job.row.location_text.clone(),
+            seniority: job.row.seniority.clone(),
             description: None,
-            tags: row.tags,
-            posted_at: row.posted_at,
-            first_seen_at: row.first_seen_at,
-            score: i64::from(score),
-            score_reasons: reasons,
-            status: ApplicationStatus::parse(row.application_status.as_deref()),
+            tags: job.row.tags.clone(),
+            posted_at: job.row.posted_at.clone(),
+            first_seen_at: job.row.first_seen_at.clone(),
+            score: i64::from(job.score),
+            score_reasons: job.reasons.clone(),
+            status: ApplicationStatus::parse(job.row.application_status.as_deref()),
         })
         .collect::<Vec<_>>();
     let mut response = (StatusCode::OK, Json(items)).into_response();
@@ -621,6 +625,7 @@ async fn update_status(
         tracing::error!(%error, job_id, user_id = user.id, "failed to commit status update");
         AppError::internal("failed to update application status")
     })?;
+    invalidate_ranked_jobs(user.id);
     let company_name = if let Some(company_id) = job.company_id {
         sqlx::query_scalar::<_, String>("SELECT name FROM companies WHERE id = $1")
             .bind(company_id)
@@ -781,6 +786,7 @@ async fn put_profile(
         tracing::error!(%error, user_id = user.id, "failed to update profile");
         AppError::internal("failed to update profile")
     })?;
+    invalidate_ranked_jobs(user.id);
     Ok(Json(profile_read(Some(&updated))))
 }
 
@@ -872,6 +878,93 @@ struct StatsRow {
     applied: i64,
     replies: i64,
     interviews: i64,
+}
+
+async fn ranked_jobs_for_user(
+    pool: &sqlx::PgPool,
+    user_id: i32,
+) -> Result<Arc<Vec<RankedJob>>, AppError> {
+    if let Some(jobs) = cached_ranked_jobs(user_id, Instant::now()) {
+        return Ok(jobs);
+    }
+
+    let profile = load_profile(pool, user_id).await?;
+    let scoring_profile = scoring_profile(profile.as_ref());
+    let rows = sqlx::query_as::<_, JobListRow>(
+        "SELECT j.id, j.title, j.source, j.url, j.company_id, j.location_text, j.seniority, \
+                j.tags, j.posted_at, j.first_seen_at, j.signals, c.name AS company_name, \
+                a.status::text AS application_status \
+         FROM jobs j \
+         LEFT JOIN companies c ON c.id = j.company_id \
+         LEFT JOIN applications a ON a.job_id = j.id AND a.user_id = $1 \
+         WHERE j.is_active = TRUE ORDER BY j.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, user_id, "failed to query dashboard jobs");
+        AppError::internal("failed to query jobs")
+    })?;
+
+    let mut ranked = rows
+        .into_iter()
+        .map(|row| {
+            let (score, reasons) = score_list_row(&row, &scoring_profile);
+            RankedJob {
+                row,
+                score,
+                reasons,
+            }
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| right.row.first_seen_at.cmp(&left.row.first_seen_at))
+    });
+
+    let ranked = Arc::new(ranked);
+    cache_ranked_jobs(user_id, Arc::clone(&ranked), Instant::now());
+    Ok(ranked)
+}
+
+fn filter_ranked_jobs<'a>(
+    jobs: &'a [RankedJob],
+    query: &JobsQuery,
+    today: chrono::NaiveDate,
+) -> (Vec<&'a RankedJob>, usize) {
+    let mut filtered = Vec::new();
+    let mut excluded_count = 0usize;
+    for job in jobs {
+        let row = &job.row;
+        if query
+            .source
+            .as_ref()
+            .is_some_and(|source| source != &row.source)
+            || query
+                .company_id
+                .is_some_and(|company| Some(company) != row.company_id.map(i64::from))
+            || query.seniority.as_ref().is_some_and(|seniority| {
+                row.seniority.as_deref().unwrap_or("").to_lowercase() != seniority.to_lowercase()
+            })
+            || (query.new_today && row.first_seen_at.date_naive() < today)
+            || (query.tracked && row.application_status.is_none())
+            || query
+                .status
+                .is_some_and(|status| row.application_status.as_deref() != Some(status.as_str()))
+        {
+            continue;
+        }
+        if job.score == 0 {
+            excluded_count += 1;
+        }
+        if query.include_excluded || query.tracked || job.score > 0 {
+            filtered.push(job);
+        }
+    }
+    (filtered, excluded_count)
 }
 
 async fn load_profile(pool: &sqlx::PgPool, user_id: i32) -> Result<Option<ProfileRow>, AppError> {
@@ -1105,5 +1198,76 @@ fn set_optional_preference(
         MaybeField::Value(value) => {
             preferences.insert(key.to_string(), json!(value));
         }
+    }
+}
+
+#[cfg(test)]
+mod ranked_jobs_tests {
+    use super::*;
+
+    fn job(id: i32, score: i32, status: Option<&str>) -> RankedJob {
+        RankedJob {
+            row: JobListRow {
+                id,
+                title: format!("Job {id}"),
+                source: "greenhouse".into(),
+                url: format!("https://example.test/jobs/{id}"),
+                company_id: Some(10),
+                location_text: None,
+                seniority: None,
+                tags: Vec::new(),
+                posted_at: None,
+                first_seen_at: Utc::now(),
+                signals: None,
+                company_name: Some("Example".into()),
+                application_status: status.map(str::to_string),
+            },
+            score,
+            reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ranked_job_cache_expires_and_can_be_invalidated() {
+        let user_id = i32::MIN;
+        let now = Instant::now();
+        cache_ranked_jobs(user_id, Arc::new(Vec::new()), now);
+
+        assert!(cached_ranked_jobs(
+            user_id,
+            now + RANKED_JOBS_CACHE_TTL - Duration::from_secs(1)
+        )
+        .is_some());
+        assert!(cached_ranked_jobs(user_id, now + RANKED_JOBS_CACHE_TTL).is_none());
+
+        cache_ranked_jobs(user_id, Arc::new(Vec::new()), Instant::now());
+        invalidate_ranked_jobs(user_id);
+        assert!(cached_ranked_jobs(user_id, Instant::now()).is_none());
+    }
+
+    #[test]
+    fn ranked_job_filters_keep_status_and_exclusion_counts() {
+        let jobs = vec![
+            job(1, 80, None),
+            job(2, 0, Some("applied")),
+            job(3, 0, Some("skipped")),
+        ];
+        let query = JobsQuery {
+            source: Some("greenhouse".into()),
+            company_id: Some(10),
+            seniority: None,
+            new_today: false,
+            status: Some(ApplicationStatus::Applied),
+            tracked: true,
+            include_excluded: false,
+            limit: Some(20),
+            offset: 0,
+        };
+
+        let (filtered, excluded_count) = filter_ranked_jobs(&jobs, &query, Utc::now().date_naive());
+
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].row.id, 2);
+        assert_eq!(excluded_count, 1);
     }
 }
